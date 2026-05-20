@@ -33,6 +33,8 @@ use chartered_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::instrumentation::RuntimeInstrumentation;
+
 #[derive(Debug, Clone)]
 pub enum BackendBuildError {
     MissingEnv(&'static str),
@@ -65,6 +67,7 @@ pub struct OpenAiBackendFactory {
     default_model: Option<String>,
     api_key: Option<String>,
     client: reqwest::Client,
+    instrumentation: Option<RuntimeInstrumentation>,
 }
 
 impl OpenAiBackendFactory {
@@ -72,7 +75,7 @@ impl OpenAiBackendFactory {
     /// `LLM_BASE_URL` is mandatory; `LLM_MODEL` provides the default
     /// model for backends whose per-role `model` is unset; `LLM_API_KEY`
     /// is optional.
-    pub fn from_env() -> Result<Self, BackendBuildError> {
+    pub fn from_env(instrumentation: Option<RuntimeInstrumentation>) -> Result<Self, BackendBuildError> {
         let base_url =
             env::var("LLM_BASE_URL").map_err(|_| BackendBuildError::MissingEnv("LLM_BASE_URL"))?;
         let default_model = env::var("LLM_MODEL").ok();
@@ -86,6 +89,7 @@ impl OpenAiBackendFactory {
             default_model,
             api_key,
             client,
+            instrumentation,
         })
     }
 
@@ -108,6 +112,7 @@ impl OpenAiBackendFactory {
             model,
             api_key: self.api_key.clone(),
             client: self.client.clone(),
+            instrumentation: self.instrumentation.clone(),
         })
     }
 }
@@ -118,6 +123,7 @@ pub struct OpenAiCompatibleBackend {
     model: String,
     api_key: Option<String>,
     client: reqwest::Client,
+    instrumentation: Option<RuntimeInstrumentation>,
 }
 
 impl OpenAiCompatibleBackend {
@@ -152,39 +158,49 @@ impl CognitionBackend for OpenAiCompatibleBackend {
             http_req = http_req.bearer_auth(key);
         }
 
-        let resp = http_req
-            .send()
-            .await
-            .map_err(|e| CognitionError(format!("HTTP request to {url}: {e}")))?;
+        let complete = || async {
+            let resp = http_req
+                .send()
+                .await
+                .map_err(|e| CognitionError(format!("HTTP request to {url}: {e}")))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(CognitionError(format!(
-                "HTTP {status} from {url}: {body_text}"
-            )));
+            let status = resp.status();
+            if !status.is_success() {
+                let body_text = resp.text().await.unwrap_or_default();
+                return Err(CognitionError(format!(
+                    "HTTP {status} from {url}: {body_text}"
+                )));
+            }
+
+            let parsed: ChatResponse = resp
+                .json()
+                .await
+                .map_err(|e| CognitionError(format!("decoding JSON from {url}: {e}")))?;
+
+            let raw_text = parsed
+                .choices
+                .first()
+                .map(|c| c.message.content.clone())
+                .unwrap_or_default();
+            let canonical = canonicalize_assistant_response(&raw_text);
+            let usage = parsed.usage.unwrap_or_default();
+
+            Ok(CognitionResponse {
+                text: canonical.text,
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                cache_hit_tokens: usage.cached_tokens,
+                tool_call_hint: canonical.tool_call_hint,
+            })
+        };
+
+        if let Some(instrumentation) = &self.instrumentation {
+            instrumentation
+                .trace_generation(&self.id, &self.model, request, complete)
+                .await
+        } else {
+            complete().await
         }
-
-        let parsed: ChatResponse = resp
-            .json()
-            .await
-            .map_err(|e| CognitionError(format!("decoding JSON from {url}: {e}")))?;
-
-        let raw_text = parsed
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .unwrap_or_default();
-        let canonical = canonicalize_assistant_response(&raw_text);
-        let usage = parsed.usage.unwrap_or_default();
-
-        Ok(CognitionResponse {
-            text: canonical.text,
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            cache_hit_tokens: usage.cached_tokens,
-            tool_call_hint: canonical.tool_call_hint,
-        })
     }
 }
 
@@ -387,7 +403,7 @@ mod tests {
         unsafe {
             env::remove_var("LLM_BASE_URL");
         }
-        let err = match OpenAiBackendFactory::from_env() {
+        let err = match OpenAiBackendFactory::from_env(None) {
             Ok(_) => panic!("expected MissingEnv error"),
             Err(e) => e,
         };

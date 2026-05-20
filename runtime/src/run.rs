@@ -27,6 +27,7 @@ use chartered_dispatch::ExecutorRegistry;
 use serde::Serialize;
 
 use crate::config::{self, BackendKind, TesterConfig};
+use crate::instrumentation::RuntimeInstrumentation;
 use crate::openai_backend::OpenAiBackendFactory;
 use crate::persistence::{self, AppendOnlyFileReceiptStore, JsonlSink, LoggingBackend};
 
@@ -127,7 +128,8 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     // Build the OpenAI factory once and reuse the shared reqwest::Client
     // across all OpenAI-backed roles. Constructed lazily — fake-only
     // deployments never read env or build an HTTP client.
-    let openai_factory = build_openai_factory_if_needed(&cfg)?;
+    let instrumentation = RuntimeInstrumentation::from_env(run_id.clone());
+    let openai_factory = build_openai_factory_if_needed(&cfg, instrumentation)?;
     let backends = BackendCtx {
         log: cognition_log.clone(),
         openai: openai_factory.as_ref(),
@@ -526,6 +528,7 @@ fn build_backend(
 /// `backend = "openai"` — pure fake-mode deployments stay env-free.
 fn build_openai_factory_if_needed(
     cfg: &config::DeploymentConfig,
+    instrumentation: Option<RuntimeInstrumentation>,
 ) -> Result<Option<OpenAiBackendFactory>, RunError> {
     let needs_openai = cfg.steward.actor.backend == BackendKind::OpenAi
         || cfg.steward.evaluator.backend == BackendKind::OpenAi
@@ -542,7 +545,7 @@ fn build_openai_factory_if_needed(
     if !needs_openai {
         return Ok(None);
     }
-    OpenAiBackendFactory::from_env()
+    OpenAiBackendFactory::from_env(instrumentation)
         .map(Some)
         .map_err(|e| RunError(format!("OpenAI factory: {e}")))
 }

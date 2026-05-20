@@ -8,6 +8,7 @@
 //! and a production deployment.
 
 pub mod config;
+pub mod instrumentation;
 pub mod openai_backend;
 pub mod persistence;
 pub mod run;
